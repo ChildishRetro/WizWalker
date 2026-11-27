@@ -55,6 +55,9 @@ from .utils import (
 )
 
 
+TELEPORT_STEP_DISTANCE = 0
+
+
 class Client:
     """
     Represents a connected wizard client
@@ -89,7 +92,7 @@ class Client:
 
         self._disable_drops_bool = None
         self._auto_puzzle_bool = None
-        self._teleport_distance = 4000
+        self._teleport_distance = None
         self._currently_teleporting = False
         self._server_move_snapback_bool = None
         self._server_teleport_snapback_bool = None
@@ -508,8 +511,17 @@ class Client:
         await body.write_yaw(yaw)
         await utils.timed_send_key(self.window_handle, Keycode.W, move_seconds)
 
-    async def modify_teleport_distance(self, value: int):
+    async def modify_teleport_distance(self, value: Optional[int]):
         self._teleport_distance = value
+
+    def _get_teleport_distance(self) -> int:
+        value = self._teleport_distance
+        if value is None:
+            value = TELEPORT_STEP_DISTANCE
+        try:
+            return max(0, int(value))
+        except (TypeError, ValueError):
+            return 0
 
     async def is_calescent_tracker_active(self) -> bool:
         calescent_tracker_active_bool = await self.hook_handler.read_calescent_tracker_active_bool()
@@ -542,8 +554,46 @@ class Client:
             return
 
         self._currently_teleporting = True
+        try:
+            await self._teleport_impl(
+                xyz,
+                yaw,
+                wait_on_inuse=wait_on_inuse,
+                wait_on_inuse_timeout=wait_on_inuse_timeout,
+                purge_on_after_unuser_fixer=purge_on_after_unuser_fixer,
+                purge_on_after_unuser_fixer_timeout=purge_on_after_unuser_fixer_timeout,
+            )
+        finally:
+            self._currently_teleporting = False
 
+    async def _teleport_impl(
+            self,
+            xyz: XYZ,
+            yaw: float = None,
+            *,
+            wait_on_inuse: bool = True,
+            wait_on_inuse_timeout: float = 1.0,
+            purge_on_after_unuser_fixer: bool = True,
+            purge_on_after_unuser_fixer_timeout: float = 0.6,
+    ):
         client_object_addr = await self.client_object.read_base_address()
+
+        step_distance = self._get_teleport_distance()
+
+        if step_distance == 0 or not self.hook_handler._check_if_hook_active(ServerMoveSnapbackHook):
+            await self._teleport_object(
+                client_object_addr,
+                xyz,
+                wait_on_inuse,
+                wait_on_inuse_timeout,
+                purge_on_after_unuser_fixer,
+                purge_on_after_unuser_fixer_timeout,
+            )
+
+            if yaw is not None:
+                await self.body.write_yaw(yaw)
+
+            return
 
         player_is_mounted = False
         pet_mode = False
@@ -570,7 +620,7 @@ class Client:
         current_xyz = await self.client_object.location() if pet_mode else await self.body.position()
         distance_from_final = math.dist((xyz.x, xyz.y), (current_xyz.x, current_xyz.y))
 
-        teleport_distance = (1.4 * self._teleport_distance) if player_is_mounted else self._teleport_distance
+        teleport_distance = (1.4 * step_distance) if player_is_mounted else step_distance
         teleport_distance_on_fail = int(teleport_distance * 0.5)
         teleport_distance_snapback_unlikely = 2800 if player_is_mounted else 2000
 
@@ -586,8 +636,6 @@ class Client:
 
             if yaw is not None:
                 await self.body.write_yaw(yaw)
-
-            self._currently_teleporting = False
 
             return
 
@@ -669,7 +717,6 @@ class Client:
         if yaw is not None:
             await self.body.write_yaw(yaw)
 
-        self._currently_teleporting = False
 
     async def _teleport_object(
             self,
