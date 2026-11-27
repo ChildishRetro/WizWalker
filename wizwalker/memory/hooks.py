@@ -1031,6 +1031,7 @@ class DanceGameMovesHook(SimpleHook):
 
 
 MOUSELESS_PATCH_SECOND_FLAG = True
+MOUSELESS_PATCH_TRACK_MOUSE_EVENT = False
 
 
 class MouselessCursorMoveHook(User32GetClassInfoBaseHook):
@@ -1040,6 +1041,7 @@ class MouselessCursorMoveHook(User32GetClassInfoBaseHook):
 
         self.toggle_bool_addrs = ()
         self.set_cursor_pos = None
+        self.track_mouse_event = None
 
     async def hook(self):
         try:
@@ -1057,6 +1059,13 @@ class MouselessCursorMoveHook(User32GetClassInfoBaseHook):
         except Exception:
             pass
         self.set_cursor_pos = None
+        try:
+            if self.track_mouse_event:
+                addr, orig = self.track_mouse_event
+                await self.write_bytes(addr, orig)
+        except Exception:
+            pass
+        self.track_mouse_event = None
         for bool_addr in self.toggle_bool_addrs:
             try:
                 await self.write_bytes(bool_addr, b"\x00")
@@ -1173,6 +1182,18 @@ class MouselessCursorMoveHook(User32GetClassInfoBaseHook):
         # ret + 5 noops
         await self.write_bytes(set_cursor_pos, b"\xC3" + (b"\x90" * 5))
 
+        if MOUSELESS_PATCH_TRACK_MOUSE_EVENT:
+            try:
+                tme = await self.get_address_from_symbol("user32.dll", "TrackMouseEvent")
+                if tme:
+                    self.track_mouse_event = (tme, await self.read_bytes(tme, 6))
+                    await self.write_bytes(tme, b"\xB8\x01\x00\x00\x00\xC3")
+                    logger.debug(f"TrackMouseEvent patched at {tme:#x}")
+                else:
+                    logger.warning("TrackMouseEvent address not found")
+            except Exception as e:
+                logger.warning(f"TrackMouseEvent patch failed: {e!r}")
+
     async def set_mouse_pos_addr(self):
         if not self._is_cached("mouse_pos_addr"):
             self.mouse_pos_addr = await self.allocate(8)
@@ -1222,6 +1243,11 @@ class MouselessCursorMoveHook(User32GetClassInfoBaseHook):
         if self.set_cursor_pos:
             set_cursor_pos, set_cursor_pos_bytes = self.set_cursor_pos
             await self.write_bytes(set_cursor_pos, set_cursor_pos_bytes)
+
+        if self.track_mouse_event:
+            tme_addr, tme_bytes = self.track_mouse_event
+            await self.write_bytes(tme_addr, tme_bytes)
+            self.track_mouse_event = None
 
 
 class ChatHook(SimpleHook):
