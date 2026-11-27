@@ -10,6 +10,7 @@ from loguru import logger
 
 from .memory_reader import MemoryReader
 from wizwalker.constants import kernel32
+from wizwalker.errors import PatternFailed
 
 
 class MemoryHook(MemoryReader):
@@ -1029,6 +1030,9 @@ class DanceGameMovesHook(SimpleHook):
         return bytecode
 
 
+MOUSELESS_PATCH_SECOND_FLAG = True
+
+
 class MouselessCursorMoveHook(User32GetClassInfoBaseHook):
     def __init__(self, memory_handler, hook_cache = {}):
         super().__init__(memory_handler, hook_cache=hook_cache)
@@ -1038,6 +1042,48 @@ class MouselessCursorMoveHook(User32GetClassInfoBaseHook):
         self.set_cursor_pos = None
 
     async def hook(self):
+        try:
+            await self._hook_impl()
+        except BaseException:
+            await self._rollback_failed_hook()
+            raise
+
+    async def _rollback_failed_hook(self):
+        logger.warning("Mouseless cursor hook failed to install; rolling back")
+        try:
+            if self.set_cursor_pos:
+                addr, orig = self.set_cursor_pos
+                await self.write_bytes(addr, orig)
+        except Exception:
+            pass
+        self.set_cursor_pos = None
+        for bool_addr in self.toggle_bool_addrs:
+            try:
+                await self.write_bytes(bool_addr, b"\x00")
+            except Exception:
+                pass
+        self.toggle_bool_addrs = ()
+        try:
+            ja = getattr(self, "jump_address", None)
+            orig = getattr(self, "jump_original_bytecode", None)
+            if ja and orig:
+                await self.write_bytes(ja, orig)
+        except Exception:
+            pass
+        self._hooked_instances -= 1
+        if (
+            self._hooked_instances <= 0
+            and self._autobot_addr is not None
+            and self._autobot_original_bytes is not None
+        ):
+            try:
+                await self.write_bytes(self._autobot_addr, self._autobot_original_bytes)
+            except Exception:
+                pass
+            self._autobot_bytes_offset = 0
+            self._autobot_original_bytes = None
+
+    async def _hook_impl(self):
         """
         Writes jump_bytecode to jump address and hook bytecode to hook address
         """
@@ -1082,26 +1128,38 @@ class MouselessCursorMoveHook(User32GetClassInfoBaseHook):
             bool_one_address = self._get_cached("bool_one_address")
 
         bool_two_address = None
-        if not self._is_cached("bool_two_address"):
-            if a := await self.pattern_scan(
-                rb"\xC6\x86...\x00\x00\x33\xF6\x89",
-                module="WizardGraphicalClient.exe",
+        if not MOUSELESS_PATCH_SECOND_FLAG:
+            pass
+        elif not self._is_cached("bool_two_address"):
+            a = None
+            for _pat in (
+                rb"\xC6\x86...\x00\x00\x33\xFF(?:\x48)?\x89",
+                rb"\xC6\x86...\x00\x00\x33\xF6(?:\x48)?\x89",
             ):
+                try:
+                    a = await self.pattern_scan(_pat, module="WizardGraphicalClient.exe")
+                except PatternFailed:
+                    a = None
+                if a:
+                    break
+            if a:
                 self._cache("bool_two_address", a)
                 bool_two_address = a
         else:
             bool_two_address = self._get_cached("bool_two_address")
 
-        if bool_one_address is None or bool_two_address is None:
+        if bool_one_address is None or (MOUSELESS_PATCH_SECOND_FLAG and bool_two_address is None):
             raise RuntimeError("toogle bool address pattern failed")
 
-        # bool is 6 away from pattern target
-        bool_two_address += 6
+        if MOUSELESS_PATCH_SECOND_FLAG:
+            # bool is 6 away from pattern target
+            bool_two_address += 6
+            self.toggle_bool_addrs = (bool_one_address, bool_two_address)
+        else:
+            self.toggle_bool_addrs = (bool_one_address,)
 
-        self.toggle_bool_addrs = (bool_one_address, bool_two_address)
-
-        await self.write_bytes(bool_one_address, b"\x01")
-        await self.write_bytes(bool_two_address, b"\x01")
+        for _addr in self.toggle_bool_addrs:
+            await self.write_bytes(_addr, b"\x01")
 
         set_cursor_pos = None
         if not self._is_cached("SetCursorPos"):
