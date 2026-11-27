@@ -119,6 +119,12 @@ class Window(PropertyClass):
     async def is_visible(self):
         return WindowFlags.visible in await self.flags()
 
+    # NOTE: the offsets used by maybe_graphical_spell (1112), maybe_spell_grayed (1216) and
+    # maybe_combat_participant (1896) moved by +8 in the game update that broke auto combat
+    # (they were 1104, 1208 and 1888). They come from upstream (MajorPain1/wizwalker commits
+    # 5bd8aa7 and eec1c2b). If combat stops finding spells or the participant after a future
+    # game update, these are the first numbers to re-check.
+
     # This is here because checking in .children slows down window filtering majorly
     async def maybe_graphical_spell(self, *, check_type: bool = False) -> Optional[DynamicGraphicalSpell]:
         if check_type:

@@ -151,6 +151,10 @@ class AutoBotBaseHook(MemoryHook):
         try:
             await super().hook()
         except BaseException:
+            # The autobot allocator never frees, so a failed install used to leak its
+            # bytes on every retry until the 4100-byte block was gone. If the jump
+            # never went live (the game's code at jump_address is untouched), the
+            # cave bytes were never executed and can be returned.
             allocs = getattr(self, "_autobot_allocs", [])
             if allocs:
                 live = False
@@ -160,10 +164,11 @@ class AutoBotBaseHook(MemoryHook):
                     if jb and ja:
                         live = (await self.read_bytes(ja, len(jb))) == jb
                 except Exception:
-                    live = True
+                    live = True   # can't tell -> assume live, keep the bytes reserved
                 if not live:
                     start = allocs[0][0]
                     end = allocs[-1][0] + allocs[-1][1]
+                    # noinspection PyProtectedMember
                     self.hook_handler._release_autobot_bytes(start, end)
                 self._autobot_allocs = []
             raise
@@ -291,6 +296,7 @@ class QuestHook(SimpleHook):
 
 class ClientHook(SimpleHook):
     pattern = (
+        # 6 wildcard bytes + wildcard stack offset: matches both older and current game builds
         rb"\x18\x48......\x48\x8B\x7C\x24.\x48\x85\xFF\x74\x29\x8B\xC6\xF0\x0F\xC1\x47\x08\x83\xF8\x01\x75\x1D"
         rb"\x48\x8B\x07\x48\x8B\xCF\xFF\x50\x08\xF0\x0F\xC1\x77\x0C"
     )
@@ -1030,8 +1036,19 @@ class DanceGameMovesHook(SimpleHook):
         return bytecode
 
 
+# The second "toggle bool" patch turns `mov byte [rsi+0x134], 0` into `mov byte [rsi+0x134], 1`
+# inside the game's SetMouseLook(false) branch (it fires "MouseLookToggled"). With the flag
+# forced to 1, mouse look can never be switched off again once something turns it on, which
+# shows up as: cursor hidden + clicks no longer reaching the spell buttons after round 1.
+# On by default (this is what Phantasia is tested with); set False if cursor-hidden /
+# dropped-click symptoms appear on a new game build.
 MOUSELESS_PATCH_SECOND_FLAG = True
-MOUSELESS_PATCH_TRACK_MOUSE_EVENT = False
+
+# Stops the game from asking Windows for WM_MOUSELEAVE (TrackMouseEvent -> `mov eax,1 ; ret`).
+# With the real cursor elsewhere, Windows would answer "mouse left" right after our fake
+# WM_MOUSEMOVE, and the game seems to drop clicks once it thinks the mouse is outside.
+# On by default (this is what Phantasia is tested with); set False to leave TrackMouseEvent alone.
+MOUSELESS_PATCH_TRACK_MOUSE_EVENT = True
 
 
 class MouselessCursorMoveHook(User32GetClassInfoBaseHook):
@@ -1047,6 +1064,10 @@ class MouselessCursorMoveHook(User32GetClassInfoBaseHook):
         try:
             await self._hook_impl()
         except BaseException:
+            # A half-applied mouseless hook used to stay in the game: GetCursorPos
+            # jumped into a cave, GetClassInfoExA zeroed, and (because the hook never
+            # got registered) nothing ever restored them -- and the NEXT attempt then
+            # saved the zeroed bytes as the "original". Undo every step, then re-raise.
             await self._rollback_failed_hook()
             raise
 
@@ -1138,8 +1159,10 @@ class MouselessCursorMoveHook(User32GetClassInfoBaseHook):
 
         bool_two_address = None
         if not MOUSELESS_PATCH_SECOND_FLAG:
-            pass
+            pass    # see MOUSELESS_PATCH_SECOND_FLAG above
         elif not self._is_cached("bool_two_address"):
+            # Try the 33 FF (edi) pattern first; only if it finds nothing fall back to 33 F6 (esi).
+            # They must NOT be combined in one regex: 33 F6 also matches an unrelated spot.
             a = None
             for _pat in (
                 rb"\xC6\x86...\x00\x00\x33\xFF(?:\x48)?\x89",

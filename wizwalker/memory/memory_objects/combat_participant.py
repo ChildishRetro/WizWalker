@@ -488,6 +488,8 @@ class CombatParticipant(PropertyClass):
         await self.write_value_to_offset(682, ignore_spells_pvp_only_flag, Primitive.bool)
 
     async def boss_mob(self) -> bool:
+        # Players are never bosses. Without this, the fallback offset below can read a
+        # stale/garbage value for player participants, so the bot picked ITSELF as "boss".
         if await self.is_player():
             return False
         # we use the npc template instead if possible

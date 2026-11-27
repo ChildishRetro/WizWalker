@@ -180,6 +180,10 @@ class HookHandler(MemoryReader):
         self._base_addrs = {}
 
     def _release_autobot_bytes(self, start: int, end: int) -> bool:
+        """Give back [start, end) (absolute addresses) if it is the most recent
+        allocation, i.e. nothing was allocated after it. Only used for hooks whose
+        install FAILED before their jump went live, so the bytes were never executed.
+        Returns True if the bump pointer was rolled back."""
         if self._autobot_address is None:
             return False
         if self._autobot_address + self._autobot_pos == end:
@@ -257,6 +261,9 @@ class HookHandler(MemoryReader):
         await self.activate_render_context_hook(wait_for_ready=False)
         await self.activate_movement_teleport_hook(wait_for_ready=False)
         await self.activate_drops_toggle_hook(wait_for_ready=False)
+        # Optional hooks (newer game features / stepped teleport). If the game build doesn't
+        # match one of their patterns it is skipped instead of failing the whole activation;
+        # without the snapback hooks Client.teleport() simply uses a single hop.
         for _optional in (
             self.activate_auto_puzzle_hook,
             self.activate_update_zone_counter_hook,
@@ -270,6 +277,12 @@ class HookHandler(MemoryReader):
                 pass
             except Exception as e:
                 logger.warning(f"Optional hook {_optional.__name__} unavailable: {e!r}")
+
+        # Say plainly which teleport mode we ended up with, so it never has to be guessed.
+        if self._check_if_hook_active(ServerMoveSnapbackHook):
+            logger.info("Server move snapback hook active: long teleports can use stepped hops.")
+        else:
+            logger.warning("Server move snapback hook NOT active: every teleport will be a single hop.")
 
         if wait_for_ready:
             wait_tasks = []

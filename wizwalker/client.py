@@ -55,6 +55,20 @@ from .utils import (
 )
 
 
+# ---------------------------------------------------------------------------------------
+# TELEPORT SETTINGS  (easy to adjust)
+#
+# TELEPORT_STEP_DISTANCE decides how Client.teleport() travels:
+#     0     -> ONE HOP. Teleport straight to the target in a single jump (the old behaviour).
+#     N > 0 -> STEPPED. Hop at most N units at a time and watch for the server snapping the
+#              player back; after a snapback it retries with shorter hops. A mounted player
+#              hops 1.4x further. Anything closer than ~2000 units is always a single hop.
+#
+# Deimos sets this from Settings -> Teleport at startup and whenever Settings is saved.
+# Changing it here (or at runtime, wizwalker.client.TELEPORT_STEP_DISTANCE = 4000) affects
+# every client. Client.modify_teleport_distance(n) overrides it for ONE client only
+# (pass None to go back to this global value).
+# ---------------------------------------------------------------------------------------
 TELEPORT_STEP_DISTANCE = 0
 
 
@@ -92,7 +106,7 @@ class Client:
 
         self._disable_drops_bool = None
         self._auto_puzzle_bool = None
-        self._teleport_distance = None
+        self._teleport_distance = None  # None -> use TELEPORT_STEP_DISTANCE
         self._currently_teleporting = False
         self._server_move_snapback_bool = None
         self._server_teleport_snapback_bool = None
@@ -512,6 +526,8 @@ class Client:
         await utils.timed_send_key(self.window_handle, Keycode.W, move_seconds)
 
     async def modify_teleport_distance(self, value: Optional[int]):
+        """Override the teleport step distance for this client only (None = use the global
+        TELEPORT_STEP_DISTANCE, 0 = single hop)."""
         self._teleport_distance = value
 
     def _get_teleport_distance(self) -> int:
@@ -564,6 +580,7 @@ class Client:
                 purge_on_after_unuser_fixer_timeout=purge_on_after_unuser_fixer_timeout,
             )
         finally:
+            # always cleared, even if something above raised
             self._currently_teleporting = False
 
     async def _teleport_impl(
@@ -580,6 +597,8 @@ class Client:
 
         step_distance = self._get_teleport_distance()
 
+        # Single-hop mode (step distance 0), or the snapback hooks aren't running so we can't
+        # tell whether a hop was rejected: teleport straight to the target in one jump.
         if step_distance == 0 or not self.hook_handler._check_if_hook_active(ServerMoveSnapbackHook):
             await self._teleport_object(
                 client_object_addr,
