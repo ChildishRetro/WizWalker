@@ -83,7 +83,11 @@ class HookHandler(MemoryReader):
             autobot_size = self.AUTOBOT_SIZE_TWO
 
         if self._autobot_pos + size > autobot_size:
-            raise RuntimeError("Somehow went over autobot size")
+            raise RuntimeError(
+                f"Somehow went over autobot size (pos={self._autobot_pos}, "
+                f"requested={size}, size={autobot_size}, "
+                f"active_hooks={[t.__name__ for t in self._active_hooks]})"
+            )
 
         addr = self._autobot_address + self._autobot_pos
         self._autobot_pos += size
@@ -175,6 +179,15 @@ class HookHandler(MemoryReader):
         self._autobot_address = None
         self._base_addrs = {}
 
+    def _release_autobot_bytes(self, start: int, end: int) -> bool:
+        if self._autobot_address is None:
+            return False
+        if self._autobot_address + self._autobot_pos == end:
+            self._autobot_pos = start - self._autobot_address
+            logger.debug(f"Released autobot bytes; autobot position is now {self._autobot_pos}")
+            return True
+        return False
+
     async def _check_for_autobot(self):
         if self._autobot_lock is None:
             self._autobot_lock = asyncio.Lock()
@@ -244,11 +257,19 @@ class HookHandler(MemoryReader):
         await self.activate_render_context_hook(wait_for_ready=False)
         await self.activate_movement_teleport_hook(wait_for_ready=False)
         await self.activate_drops_toggle_hook(wait_for_ready=False)
-        await self.activate_auto_puzzle_hook(wait_for_ready=False)
-        await self.activate_update_zone_counter_hook(wait_for_ready=False)
-        await self.activate_server_move_snapback_hook(wait_for_ready=False)
-        await self.activate_calescent_tracker_active_hook(wait_for_ready=False)
-        await self.activate_calescent_tracker_position_hook(wait_for_ready=False)
+        for _optional in (
+            self.activate_auto_puzzle_hook,
+            self.activate_update_zone_counter_hook,
+            self.activate_server_move_snapback_hook,
+            self.activate_calescent_tracker_active_hook,
+            self.activate_calescent_tracker_position_hook,
+        ):
+            try:
+                await _optional(wait_for_ready=False)
+            except HookAlreadyActivated:
+                pass
+            except Exception as e:
+                logger.warning(f"Optional hook {_optional.__name__} unavailable: {e!r}")
 
         if wait_for_ready:
             wait_tasks = []

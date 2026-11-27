@@ -142,7 +142,30 @@ class AutoBotBaseHook(MemoryHook):
 
     async def alloc(self, size: int) -> int:
         # noinspection PyProtectedMember
-        return await self.hook_handler._allocate_autobot_bytes(size)
+        addr = await self.hook_handler._allocate_autobot_bytes(size)
+        self._autobot_allocs = getattr(self, "_autobot_allocs", []) + [(addr, size)]
+        return addr
+
+    async def hook(self):
+        try:
+            await super().hook()
+        except BaseException:
+            allocs = getattr(self, "_autobot_allocs", [])
+            if allocs:
+                live = False
+                try:
+                    jb = getattr(self, "jump_bytecode", None)
+                    ja = getattr(self, "jump_address", None)
+                    if jb and ja:
+                        live = (await self.read_bytes(ja, len(jb))) == jb
+                except Exception:
+                    live = True
+                if not live:
+                    start = allocs[0][0]
+                    end = allocs[-1][0] + allocs[-1][1]
+                    self.hook_handler._release_autobot_bytes(start, end)
+                self._autobot_allocs = []
+            raise
 
     # TODO: tell handler those bytes are free now?
     async def unhook(self):
@@ -267,7 +290,7 @@ class QuestHook(SimpleHook):
 
 class ClientHook(SimpleHook):
     pattern = (
-        rb"\x18\x48\x8B\x9B\xC0\x01\x00\x00\x48\x8B\x7C\x24.\x48\x85\xFF\x74\x29\x8B\xC6\xF0\x0F\xC1\x47\x08\x83\xF8\x01\x75\x1D"
+        rb"\x18\x48......\x48\x8B\x7C\x24.\x48\x85\xFF\x74\x29\x8B\xC6\xF0\x0F\xC1\x47\x08\x83\xF8\x01\x75\x1D"
         rb"\x48\x8B\x07\x48\x8B\xCF\xFF\x50\x08\xF0\x0F\xC1\x77\x0C"
     )
     exports = [("current_client_addr", 8)]
