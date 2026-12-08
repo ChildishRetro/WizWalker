@@ -175,25 +175,49 @@ class Window(PropertyClass):
         offset = 736
 
         if await self.maybe_read_type_name() in ("ControlText", "ControlList"):
-            offset = 712
+            offset = 720  # was 712 on older game builds; 720 matches the current one
 
-        base_address = await self.read_base_address() + offset
-        string_len = await self.read_typed(base_address + 16, Primitive.int32)
-        if string_len == 0:
-            return ""
+        base = await self.read_base_address()
 
-        # wide chars take 2 bytes
-        string_len *= 2
+        # Try the current offset first, then the old (-8) and the next (+8) one, and accept the first
+        # read that decodes to real text. A wrong offset gives a garbage length or pointer.
+        first_error = None
 
-        # this is a guess, but it seems like its awlways a pointer regardless of length
+        for index, candidate in enumerate((offset, offset - 8, offset + 8)):
+            base_address = base + candidate
+            try:
+                string_len = await self.read_typed(base_address + 16, Primitive.int32)
 
-        string_address = await self.read_typed(base_address, Primitive.int64)
+                if string_len == 0:
+                    if index == 0:
+                        return ""
+                    continue
 
-        try:
-            return (await self.read_bytes(string_address, string_len)).decode("utf-16")
-        except UnicodeDecodeError:
-            return ""
-        #return await self.read_wide_string_from_offset(584)
+                if not 0 < string_len < 100_000:
+                    continue
+
+                # this is a guess, but it seems like its awlways a pointer regardless of length
+                string_address = await self.read_typed(base_address, Primitive.int64)
+
+                # wide chars take 2 bytes
+                text = (await self.read_bytes(string_address, string_len * 2)).decode("utf-16")
+
+            except UnicodeDecodeError:
+                continue  # same as before: undecodable text counts as empty
+
+            except Exception as error:
+                if first_error is None:
+                    first_error = error
+                continue
+
+            # real text may hold line breaks or tabs, but not other control characters
+            if all(char.isprintable() or char in "\r\n\t" for char in text):
+                return text
+
+        if first_error is not None:
+            raise first_error
+
+        return ""
 
     async def write_maybe_text(self, text: str):
         """
