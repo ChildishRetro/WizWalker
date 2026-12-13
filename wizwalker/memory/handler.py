@@ -180,10 +180,7 @@ class HookHandler(MemoryReader):
         self._base_addrs = {}
 
     def _release_autobot_bytes(self, start: int, end: int) -> bool:
-        """Give back [start, end) (absolute addresses) if it is the most recent
-        allocation, i.e. nothing was allocated after it. Only used for hooks whose
-        install FAILED before their jump went live, so the bytes were never executed.
-        Returns True if the bump pointer was rolled back."""
+        """Give back [start, end) (absolute addresses) if it is the most recent allocation"""
         if self._autobot_address is None:
             return False
         if self._autobot_address + self._autobot_pos == end:

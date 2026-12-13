@@ -165,7 +165,9 @@ class AutoBotBaseHook(MemoryHook):
                         live = (await self.read_bytes(ja, len(jb))) == jb
                 except Exception:
                     live = True   # can't tell -> assume live, keep the bytes reserved
-                if not live:
+                # Only release when the allocations are back to back, so another hook's bytes are never freed.
+                contiguous = all(a + s == b for (a, s), (b, _) in zip(allocs, allocs[1:]))
+                if not live and contiguous:
                     start = allocs[0][0]
                     end = allocs[-1][0] + allocs[-1][1]
                     # noinspection PyProtectedMember

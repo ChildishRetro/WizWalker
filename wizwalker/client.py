@@ -6,6 +6,7 @@ from functools import cached_property, partial
 from typing import Callable, List, Optional
 
 import pymem
+from loguru import logger
 
 from . import (
     CacheHandler,
@@ -571,7 +572,7 @@ class Client:
 
         self._currently_teleporting = True
         try:
-            await self._teleport_impl(
+            applied = await self._teleport_impl(
                 xyz,
                 yaw,
                 wait_on_inuse=wait_on_inuse,
@@ -582,6 +583,11 @@ class Client:
         finally:
             # always cleared, even if something above raised
             self._currently_teleporting = False
+
+        if not applied:
+            logger.warning(f"Teleport to {xyz} was not applied by the game")
+
+        return applied
 
     async def _teleport_impl(
             self,
@@ -600,7 +606,7 @@ class Client:
         # Single-hop mode (step distance 0), or the snapback hooks aren't running so we can't
         # tell whether a hop was rejected: teleport straight to the target in one jump.
         if step_distance == 0 or not self.hook_handler._check_if_hook_active(ServerMoveSnapbackHook):
-            await self._teleport_object(
+            applied = await self._teleport_object(
                 client_object_addr,
                 xyz,
                 wait_on_inuse,
@@ -612,7 +618,7 @@ class Client:
             if yaw is not None:
                 await self.body.write_yaw(yaw)
 
-            return
+            return applied
 
         player_is_mounted = False
         pet_mode = False
@@ -644,7 +650,7 @@ class Client:
         teleport_distance_snapback_unlikely = 2800 if player_is_mounted else 2000
 
         if teleport_distance == 0 or distance_from_final <= teleport_distance_snapback_unlikely:
-            await self._teleport_object(
+            applied = await self._teleport_object(
                 client_object_addr,
                 xyz,
                 wait_on_inuse,
@@ -656,7 +662,7 @@ class Client:
             if yaw is not None:
                 await self.body.write_yaw(yaw)
 
-            return
+            return applied
 
         angle = math.atan2(xyz.y - current_xyz.y, xyz.x - current_xyz.x)
         current_teleport_distance = teleport_distance
@@ -711,7 +717,7 @@ class Client:
                 await asyncio.sleep(1)
                 fail_counter = 0
 
-            await self._teleport_object(
+            applied = await self._teleport_object(
                 client_object_addr,
                 xyz,
                 wait_on_inuse,
@@ -736,6 +742,20 @@ class Client:
         if yaw is not None:
             await self.body.write_yaw(yaw)
 
+        return applied
+
+
+    async def _reset_teleport_state(self, jes):
+        # Restores the movement jes and clears the update flag; never raises, so the original error or cancel still propagates.
+        try:
+            hook = self.hook_handler._get_hook_by_type(MovementTeleportHook)
+            if hook._old_jes_bytes is not None:
+                for je, old_bytes in zip(jes, hook._old_jes_bytes):
+                    await self.hook_handler.write_bytes(je, old_bytes)
+
+            await self._teleport_helper.write_should_update(False)
+        except Exception as e:
+            logger.debug(f"Teleport state reset failed: {e!r}")
 
     async def _teleport_object(
             self,
@@ -749,40 +769,49 @@ class Client:
         if not self.hook_handler._check_if_hook_active(MovementTeleportHook):
             raise RuntimeError("Movement teleport not active")
 
+        jes = await self._get_je_instruction_forward_backwards()
+
         if await self._teleport_helper.should_update():
             if not wait_on_inuse:
                 raise ValueError("Tried to teleport while should update bool is set")
 
-            await maybe_wait_for_value_with_timeout(
-                self._teleport_helper.should_update,
-                value=False,
-                sleep_time=0.01,
-                timeout=wait_on_inuse_timeout,
-            )
-
-        jes = await self._get_je_instruction_forward_backwards()
-
-        await self._teleport_helper.write_target_object_address(object_address)
-        await self._teleport_helper.write_position(xyz)
-        await self._teleport_helper.write_should_update(True)
-
-        for je in jes:
-            await self.hook_handler.write_bytes(je, b"\x90" * 6)
-
-        if purge_on_after_unuser_fixer:
             try:
+                await maybe_wait_for_value_with_timeout(
+                    self._teleport_helper.should_update,
+                    value=False,
+                    sleep_time=0.01,
+                    timeout=wait_on_inuse_timeout,
+                )
+            except ExceptionalTimeout:
+                logger.warning("Teleport flag was stuck; resetting it")
+                await self._reset_teleport_state(jes)
+
+        finished = False
+
+        try:
+            await self._teleport_helper.write_target_object_address(object_address)
+            await self._teleport_helper.write_position(xyz)
+            await self._teleport_helper.write_should_update(True)
+
+            for je in jes:
+                await self.hook_handler.write_bytes(je, b"\x90" * 6)
+
+            if purge_on_after_unuser_fixer:
                 await maybe_wait_for_value_with_timeout(
                     self._teleport_helper.should_update,
                     value=False,
                     sleep_time=0.01,
                     timeout=purge_on_after_unuser_fixer_timeout,
                 )
-            except ExceptionalTimeout:
-                movement_teleport_hook = self.hook_handler._get_hook_by_type(MovementTeleportHook)
-                for je, old_bytes in zip(jes, movement_teleport_hook._old_jes_bytes):
-                    await self.hook_handler.write_bytes(je, old_bytes)
+                finished = True
+        except ExceptionalTimeout:
+            pass
+        finally:
+            if purge_on_after_unuser_fixer and not finished:
+                await self._reset_teleport_state(jes)
 
-                await self._teleport_helper.write_should_update(False)
+        # Without the purge wait there's no way to know, so it's reported as applied.
+        return finished or not purge_on_after_unuser_fixer
 
     async def enable_drops(self):
         if not self.hook_handler._check_if_hook_active(DropsToggleHook):
